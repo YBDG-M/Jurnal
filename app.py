@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import hmac
 import os
 import random
 import re
@@ -566,6 +567,30 @@ def secret(nama):
     except Exception:
         return os.environ.get(nama, "")
 
+
+# ---------------------------------------------------------------- kata sandi
+def gerbang_sandi():
+    """Tahan seluruh aplikasi sampai kata sandi (APP_PASSWORD di Secrets) benar."""
+    sandi = secret("APP_PASSWORD")
+    if not sandi:
+        st.error("APP_PASSWORD belum diatur di Secrets, jadi aplikasi dikunci.")
+        st.stop()
+    if st.session_state.get("masuk"):
+        return
+    with st.form("form_masuk"):
+        isi = st.text_input("Kata sandi", type="password")
+        kirim = st.form_submit_button("Masuk")
+    if kirim:
+        if hmac.compare_digest(isi.encode(), str(sandi).encode()):
+            st.session_state["masuk"] = True
+            st.rerun()
+        else:
+            time.sleep(1)  # perlambat tebak-tebakan
+            st.error("Kata sandi salah.")
+    st.stop()
+
+
+gerbang_sandi()
 
 # Pengaturan tidak lagi ditampilkan di UI; semua diambil otomatis dari secrets / variabel lingkungan.
 api_key = secret("GROQ_API_KEY")
