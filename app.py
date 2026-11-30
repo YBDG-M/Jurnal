@@ -2,9 +2,11 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 
 import requests
 import streamlit as st
@@ -47,6 +49,7 @@ TOPIK = {
     "Kepemimpinan": "leadership",
     "Kewirausahaan": "entrepreneurship",
     "Manajemen Strategis": "strategic management",
+    "Bisnis Digital": "digital business",
 }
 
 
@@ -129,13 +132,15 @@ def _ubah(w):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def cari_jurnal(varian, urut, bahasa, jumlah, oa_key, bidang=""):
+def cari_jurnal(varian, urut, bahasa, jumlah, oa_key, bidang="", dari_tahun=None):
     """
     Cari jurnal yang benar-benar memuat kata kunci di judul/abstrak.
     Tahap 1: frasa persis. Tahap 2 (jika hasil kurang): semua kata harus muncul.
     Setiap hasil lalu diperiksa ulang dan diurutkan sesuai pilihan pengguna.
     """
     dasar = ["has_abstract:true", "type:article"]
+    if dari_tahun:
+        dasar.append(f"from_publication_date:{dari_tahun}-01-01")
     if bahasa != "Semua":
         dasar.append("language:" + {"Indonesia": "id", "Inggris": "en"}[bahasa])
     urut_api = {
@@ -436,7 +441,7 @@ Isi tiap kunci adalah satu paragraf jawaban (bukan pertanyaan) dengan panduan is
         raise error_terakhir
     cuplikan = re.sub(r"\s+", " ", mentah)[:160]
     raise RuntimeError(
-        "Model belum mengembalikan penjelasan yang lengkap. Coba ganti Model utama di sidebar "
+        "Model belum mengembalikan penjelasan yang lengkap. Coba lagi beberapa saat lagi "
         f"(disarankan llama-3.3-70b-versatile). Jawaban model: “{cuplikan}”"
     )
 
@@ -555,51 +560,39 @@ st.markdown(
 
 
 def secret(nama):
+    """Ambil kunci dari .streamlit/secrets.toml (atau Secrets di Streamlit Cloud), lalu variabel lingkungan."""
     try:
         return st.secrets[nama]
     except Exception:
-        return ""
+        return os.environ.get(nama, "")
 
 
-with st.sidebar:
-    st.header("Pengaturan")
-    api_key = st.text_input(
-        "Groq API Key",
-        type="password",
-        value=secret("GROQ_API_KEY"),
-        help="Ambil gratis di console.groq.com/keys",
+# Pengaturan tidak lagi ditampilkan di UI; semua diambil otomatis dari secrets / variabel lingkungan.
+api_key = secret("GROQ_API_KEY")
+oa_key = secret("OPENALEX_API_KEY")
+profesi = secret("PROFESI") or "mahasiswa manajemen"
+
+pilihan = []
+if api_key:
+    try:
+        pilihan = daftar_model_groq(api_key)
+    except Exception as e:
+        st.error(f"Key Groq tidak valid / gagal ambil model: {ringkas_error(e)}")
+if pilihan:
+    nalar = ("r1", "gpt-oss", "qwen3", "deepseek", "reason", "kimi", "allam")
+    biasa = [p for p in pilihan if not any(k in p.lower() for k in nalar)] or pilihan
+    urutan = (
+        [p for p in biasa if "llama-3.3-70b" in p]
+        + [p for p in biasa if "llama-3.1-8b-instant" in p]
+        + [p for p in biasa if "llama-4" in p]
+        + biasa
     )
-    pilihan = []
-    if api_key:
-        try:
-            pilihan = daftar_model_groq(api_key)
-        except Exception as e:
-            st.error(f"Key Groq tidak valid / gagal ambil model: {ringkas_error(e)}")
-    if pilihan:
-        nalar = ("r1", "gpt-oss", "qwen3", "deepseek", "reason", "kimi", "allam")
-        biasa = [p for p in pilihan if not any(k in p.lower() for k in nalar)] or pilihan
-        urutan = (
-            [p for p in biasa if "llama-3.3-70b" in p]
-            + [p for p in biasa if "llama-3.1-8b-instant" in p]
-            + [p for p in biasa if "llama-4" in p]
-            + biasa
-        )
-        idx_utama = pilihan.index(urutan[0])
-        lain = [p for p in urutan if p != urutan[0]]
-        idx_cad = pilihan.index(lain[0]) if lain else idx_utama
-        model = st.selectbox("Model utama", pilihan, index=idx_utama)
-        cadangan = st.selectbox("Model cadangan", pilihan, index=idx_cad)
-    else:
-        model = st.text_input("Model utama", "")
-        cadangan = ""
-        st.caption("Masukkan Groq API Key, model terbaik akan muncul dengan sendirinya.")
-    oa_key = st.text_input(
-        "OpenAlex API Key",
-        type="password",
-        value=secret("OPENALEX_API_KEY"),
-        help="Untuk pencarian jurnal. Gratis di openalex.org/settings/api",
-    )
-    profesi = st.text_input("Kamu sebagai...", "mahasiswa manajemen")
+    model = urutan[0]
+    lain = [p for p in urutan if p != model]
+    cadangan = lain[0] if lain else model
+else:
+    model = ""
+    cadangan = ""
 
 
 def simpan_item(item, teks):
@@ -622,7 +615,7 @@ def simpan_item(item, teks):
 def proses_penjelasan(item, ke_koleksi=False):
     """Buat penjelasan satu jurnal lewat Groq. Bila ke_koleksi, simpan juga ke koleksi."""
     if not api_key or not model:
-        st.warning("Isi Groq API Key di sidebar dulu.")
+        st.warning("GROQ_API_KEY belum diatur di secrets.")
         return
     try:
         with st.spinner("Menyusun penjelasan..."):
@@ -660,7 +653,7 @@ def kartu_hasil(item, i, awalan=""):
             if galat:
                 st.error(f"Penjelasan gagal dibuat: {galat}")
             elif not api_key:
-                st.info("Isi Groq API Key di sidebar untuk melihat penjelasan jurnal ini.")
+                st.info("GROQ_API_KEY belum diatur, penjelasan tidak tersedia.")
             if tersimpan:  # format lama
                 tampilkan_penjelasan(tersimpan["penjelasan"])
                 st.caption("Penjelasan ini masih format lama.")
@@ -711,7 +704,109 @@ def susun_penjelasan_semua(hasil):
     bar.empty()
 
 
-tab_jurnal, tab_unggah, tab_koleksi = st.tabs(["Jurnal", "Unggah", "Koleksi"])
+# ---------------------------------------------------------------- rekomendasi harian
+RIWAYAT_FILE = "rekomendasi_harian.json"
+NAMA_HARI = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+JUMLAH_HARIAN = 3
+
+
+def tanggal_hari_ini():
+    """Tanggal menurut WIB (server cloud biasanya memakai UTC)."""
+    return datetime.now(timezone(timedelta(hours=7))).date()
+
+
+def muat_riwayat():
+    if os.path.exists(RIWAYAT_FILE):
+        try:
+            with open(RIWAYAT_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+
+def simpan_riwayat(data):
+    terakhir = sorted(data)[-60:]  # simpan 60 rekomendasi terakhir saja
+    with open(RIWAYAT_FILE, "w", encoding="utf-8") as f:
+        json.dump({k: data[k] for k in terakhir}, f, ensure_ascii=False, indent=2)
+
+
+def pilih_harian(tgl, topik):
+    """Jurnal dipilih dari yang banyak dikutip dalam 5 tahun terakhir untuk topik pilihan pengguna."""
+    pool = cari_jurnal((TOPIK[topik],), "Paling banyak dikutip", "Inggris", 40, oa_key, "", tgl.year - 5)
+    pernah = set(muat_koleksi())  # jangan ulang yang sudah dibaca / pernah direkomendasikan
+    for rec in muat_riwayat().values():
+        pernah.update(j["id"] for j in rec.get("jurnal", []))
+    segar = [x for x in pool if x["id"] not in pernah] or pool
+    pilihan = random.Random(f"{tgl.isoformat()}|{topik}").sample(segar, min(JUMLAH_HARIAN, len(segar)))
+    return pilihan
+
+
+def ambil_rekomendasi(tgl, topik, paksa=False):
+    """Muat rekomendasi hari ini untuk topik pilihan (atau buat bila belum ada), lengkap dengan penjelasannya."""
+    kunci = f"{tgl.isoformat()}|{topik}"
+    riwayat = muat_riwayat()
+    rec = riwayat.get(kunci)
+    if paksa or not rec:
+        rec = {"topik": topik, "jurnal": pilih_harian(tgl, topik)}
+        riwayat[kunci] = rec
+        simpan_riwayat(riwayat)
+
+    penjelasan = st.session_state.setdefault("penjelasan", {})
+    for it in rec["jurnal"]:
+        if it.get("penjelasan"):
+            penjelasan.setdefault(it["id"], it["penjelasan"])
+
+    dicoba = st.session_state.setdefault("harian_dicoba", set())
+    tanda = (kunci, bool(api_key and model))
+    if api_key and model and tanda not in dicoba:  # sekali per sesi agar tidak boros kuota
+        dicoba.add(tanda)
+        susun_penjelasan_semua(rec["jurnal"])
+        for it in rec["jurnal"]:
+            if penjelasan.get(it["id"]):
+                it["penjelasan"] = penjelasan[it["id"]]
+        simpan_riwayat(riwayat)
+    return rec, riwayat, kunci
+
+
+tab_hari, tab_jurnal, tab_unggah, tab_koleksi = st.tabs(["Hari ini", "Jurnal", "Unggah", "Koleksi"])
+
+with tab_hari:
+    hari = tanggal_hari_ini()
+    st.subheader(f"Bacaan {NAMA_HARI[hari.weekday()]}, {hari.strftime('%d-%m-%Y')}")
+    topik_harian = st.selectbox("Pilih topik bacaan hari ini", list(TOPIK), key="h_topik")
+    if st.button("Rekomendasi harian", type="primary"):
+        st.session_state["harian_tampil"] = True
+        st.session_state["harian_paksa"] = False
+
+    if st.session_state.get("harian_tampil"):
+        try:
+            with st.spinner("Menyiapkan bacaan hari ini..."):
+                rec, riwayat, kunci_hari = ambil_rekomendasi(
+                    hari, topik_harian, paksa=st.session_state.pop("ganti_harian", False)
+                )
+        except Exception as e:
+            st.error(f"Gagal menyiapkan rekomendasi: {ringkas_error(e)}")
+        else:
+            st.caption(f"Topik: {rec['topik']}")
+            if not (api_key and model):
+                st.info("GROQ_API_KEY belum diatur, penjelasan otomatis tidak tersedia.")
+            for i, item in enumerate(rec["jurnal"]):
+                kartu_hasil(item, i, awalan="h")
+            st.button(
+                "Ganti bacaan hari ini",
+                on_click=lambda: st.session_state.update(ganti_harian=True),
+            )
+
+    riwayat_lama = muat_riwayat()
+    kunci_sekarang = f"{hari.isoformat()}|{topik_harian}"
+    lalu = [k for k in sorted(riwayat_lama, reverse=True) if k != kunci_sekarang][:7]
+    if lalu:
+        with st.expander("Bacaan sebelumnya"):
+            for k in lalu:
+                st.markdown(f"**{k.split('|')[0]}** · {riwayat_lama[k]['topik']}")
+                for j in riwayat_lama[k]["jurnal"]:
+                    st.markdown(f"- [{j['judul']}]({j['link']})" if j.get("link") else f"- {j['judul']}")
 
 with tab_jurnal:
     topik = st.selectbox("Bidang", list(TOPIK), key="j_bidang")
