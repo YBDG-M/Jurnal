@@ -1,0 +1,5 @@
+streamlit
+requests
+groq
+pypdf
+python-docx
