@@ -1,6 +1,0 @@
-streamlit
-requests
-openai
-pypdf
-python-docx
-pillow
